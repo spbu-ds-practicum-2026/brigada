@@ -1,0 +1,20 @@
+services:
+  storage1:
+    build: .
+    environment: {DB_PATH: /data/storage.db}
+    ports: ["8001:8000"]
+    volumes: [node1_data:/data]
+  storage2:
+    build: .
+    environment: {DB_PATH: /data/storage.db}
+    ports: ["8002:8000"]
+    volumes: [node2_data:/data]
+  storage3:
+    build: .
+    environment: {DB_PATH: /data/storage.db}
+    ports: ["8003:8000"]
+    volumes: [node3_data:/data]
+volumes:
+  node1_data:
+  node2_data:
+  node3_data:
