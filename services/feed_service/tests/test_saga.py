@@ -406,3 +406,48 @@ async def test_tombstone_persists_on_restart(stand):
             }
         assert (await a.write(text="изменено")).status_code == 409
         assert a.nodes.count("PUT") == 0 and a.first()["text"] is None
+
+
+async def test_missing_is_durable_before_publication(api, monkeypatch):
+    api.nodes.offline.add(0)
+    original = api.saga.finish
+
+    def verify(lease):
+        reopened = Database(api.settings.db)
+        pending = reopened.publication(lease["postId"])
+        assert pending["feedIndexed"] == 1 and pending["status"] == "PENDING"
+        assert not reopened.page(None, 20)
+        (entry,) = reopened.rows("SELECT * FROM replication_log")
+        assert dict(entry) == {
+            "objectType": "post",
+            "postId": lease["postId"],
+            "objectId": lease["postId"],
+            "targetNode": 0,
+            "status": "MISSING",
+        }
+        original(lease)
+
+    monkeypatch.setattr(api.saga, "finish", verify)
+    assert (await api.write()).status_code == 201
+    assert api.first()["status"] == "PUBLISHED" and api.first()["missingNode"] == 0
+
+
+async def test_false_delete_ack_is_not_success(api, monkeypatch):
+    import httpx
+
+    row = api.saga.begin("A", uid(1), "пост")
+    await api.write(cancel=True)
+    original = type(api.nodes).__call__
+
+    async def bad_delete(nodes, req):
+        if req.method == "DELETE" and req.url.host == "node0":
+            return httpx.Response(200)
+        return await original(nodes, req)
+
+    with monkeypatch.context() as m:
+        m.setattr(type(api.nodes), "__call__", bad_delete)
+        await api.saga.recover()
+    assert api.first()["status"] == "COMPENSATING"
+    assert row["postId"] in api.nodes.cancelled[1]
+    await api.saga.recover()
+    assert api.first()["status"] == "CANCELLED"

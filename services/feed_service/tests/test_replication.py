@@ -4,6 +4,7 @@ from dataclasses import replace
 import pytest
 
 from feed.models import placement
+from feed.replication import Replication
 
 from .conftest import eventually, uid
 
@@ -43,7 +44,16 @@ async def test_two_copies_and_replays(stand):
 
 
 @pytest.mark.parametrize("down", [0, 1], ids=["primary", "replica"])
-async def test_outage_and_background_sync(stand, down):
+async def test_outage_and_background_sync(stand, down, monkeypatch):
+    # Открываем проход только после возврата узла. Цикл запускает сам Feed.
+    ready = asyncio.Event()
+    synchronize = Replication.synchronize
+
+    async def gated_sync(replicas):
+        await ready.wait()
+        await synchronize(replicas)
+
+    monkeypatch.setattr(Replication, "synchronize", gated_sync)
     async with stand.start(workers=True) as a:
         nodes = a.nodes
         old = (await a.write()).json()["postId"]
@@ -73,6 +83,7 @@ async def test_outage_and_background_sync(stand, down):
         )
         before = len(nodes.calls)
         nodes.offline.clear()
+        ready.set()
         await eventually(lambda: all(r["status"] == "REPAIRED" for r in a.journal()))
         assert len(a.journal()) == 3
         assert {r["objectId"] for r in a.journal()} == ids
