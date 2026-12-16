@@ -212,3 +212,42 @@ async def test_deadline(stand, monkeypatch):
         pid = (await a.write()).json()["postId"]
         assert a.first()["missingNode"] == 0
         assert (await a.client.get(f"/posts/{pid}")).status_code == 200
+
+
+async def test_read_overlaps_new_comment(api, monkeypatch):
+    pid = (await api.write()).json()["postId"]
+    original = api.replicas.read_copy
+    calls = 0
+
+    async def pause_after_reads(*args):
+        nonlocal calls
+        result = await original(*args)
+        calls += 1
+        if calls == 2:
+            assert (await api.write(2, "новый", pid)).status_code == 201
+        return result
+
+    monkeypatch.setattr(api.replicas, "read_copy", pause_after_reads)
+    path = f"/posts/{pid}/comments"
+    assert (await api.client.get(path)).json() == {"items": []}
+    assert (await api.client.get(path)).json()["items"][0]["text"] == "новый"
+
+
+async def test_pending_comment_after_restart(stand):
+    async with stand.start() as a:
+        pid = (await a.write()).json()["postId"]
+        a.nodes.lost = {0, 1}
+        assert (await a.write(2, "x", pid)).status_code == 503
+        expected = next(iter(a.nodes.comments[0].values()))
+    async with stand.start() as a:
+        a.nodes.lost.clear()
+        assert (await a.write(2, "x", pid)).json() == expected
+        assert (await a.write(2, "x", pid)).status_code == 200
+
+
+async def test_partial_comment_not_silently_lost(api):
+    pid = (await api.write()).json()["postId"]
+    api.nodes.offline.add(1)
+    assert (await api.write(2, "x", pid)).status_code == 201
+    api.nodes.offline = {0}
+    assert (await api.client.get(f"/posts/{pid}/comments")).status_code == 503

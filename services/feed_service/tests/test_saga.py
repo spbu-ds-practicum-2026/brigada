@@ -266,3 +266,26 @@ async def test_delayed_put_after_cancel(api, monkeypatch):
     assert rejected == [409] and dict(a.first()) == tombstone
     assert a.nodes.count("PUT") == 1 and not any(a.nodes.posts)
     assert not a.db.rows("SELECT * FROM feed_index")
+
+
+async def test_expiry_rolls_back_index(stand):
+    import time
+
+    stand.settings = replace(stand.settings, lease=0.1)
+    async with stand.start() as a:
+        row = a.saga.begin("A", uid(1), "пост")
+        pid = row["postId"]
+        lease = a.saga.claim(pid, "PENDING")
+
+        def late_transaction():
+            with a.saga.step(lease, "feedIndexed=1") as db:
+                db.execute(
+                    "INSERT INTO feed_index VALUES(?,?)", (pid, row["createdAt"])
+                )
+                time.sleep(0.15)
+
+        with pytest.raises(LeaseLost):
+            await asyncio.to_thread(late_transaction)
+        assert not a.first()["feedIndexed"] and not a.db.rows(
+            "SELECT * FROM feed_index"
+        )

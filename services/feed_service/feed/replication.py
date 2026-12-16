@@ -38,6 +38,16 @@ class Replication:
                 (author, key),
             ).fetchone()
 
+    async def put_comment(self, node, obj):
+        try:
+            await self.storage.put(node, obj)
+        except ContractError as exc:
+            # Вернувшийся узел может ещё не иметь родителя. Одна попытка
+            # восстановить пост до повторной записи комментария.
+            if exc.status != 404 or not await self.restore_parent(obj.postId, node):
+                raise
+            await self.storage.put(node, obj)
+
     async def create_comment(self, author, key, pid, text):
         op = self.begin_comment(author, key, pid, text)
         cid = op["objectId"]
@@ -53,24 +63,13 @@ class Replication:
         saved = set()
         for node in placement(pid):
             try:
-                await self.storage.put(node, obj)
+                await self.put_comment(node, obj)
             except Unavailable:
                 continue
-            except ContractError as exc:
-                # После возврата узла родитель ещё может не успеть восстановиться.
-                if exc.args[0] == 404 and await self.restore_parent(pid, node):
-                    try:
-                        await self.storage.put(node, obj)
-                    except Unavailable:
-                        continue
-                    except ContractError:
-                        pass
-                    else:
-                        saved.add(node)
-                if node not in saved:
-                    with self.db.connect(write=True) as db:
-                        if not self.completed(db, cid):
-                            record_result(db, cid, node, conflict=True)
+            except ContractError:
+                with self.db.connect(write=True) as db:
+                    if not self.completed(db, cid):
+                        record_result(db, cid, node, conflict=True)
             else:
                 saved.add(node)
 
@@ -116,7 +115,13 @@ class Replication:
                     target,
                 )
                 return False
-            if kind == "comment" and not self.completed(db, oid):
+            if (
+                kind == "comment"
+                and db.execute(
+                    "SELECT 1 FROM comment_operations WHERE objectId=? AND status='PENDING'",
+                    (oid,),
+                ).fetchone()
+            ):
                 return False
             missing(db, kind, oid, pid, target)
         try:
@@ -175,6 +180,15 @@ class Replication:
 
     async def comments(self, pid):
         self.db.publication(pid, published=True)
+        # Берём нижнюю границу до HTTP: комментарий, завершённый после
+        # обоих GET, не должен превращать согласованный ответ в 503.
+        required = {
+            r[0]
+            for r in self.db.rows(
+                "SELECT objectId FROM comment_operations WHERE postId=? AND status='COMPLETED'",
+                pid,
+            )
+        }
         pair = placement(pid)
         copies = await asyncio.gather(*(self.read_copy(n, Comment, pid) for n in pair))
         if all(items is None or items is OFFLINE for items in copies):
@@ -190,15 +204,14 @@ class Replication:
                 if merged.setdefault(cid, item) != item:
                     raise FeedError(502, "comment_conflict")
                 ids[node].add(cid)
-        completed = {
-            r[0]
-            for r in self.db.rows(
-                "SELECT objectId FROM comment_operations WHERE postId=? AND status='COMPLETED'",
-                pid,
-            )
-        }
-        if completed - merged.keys():
+        if required - merged.keys():
             raise FeedError(503, "comments_unavailable")
+        # На узлах может быть частичная запись до завершения операции.
+        for row in self.db.rows(
+            "SELECT objectId FROM comment_operations WHERE postId=? AND status='PENDING'",
+            pid,
+        ):
+            merged.pop(row[0], None)
         repairs = {
             (entry["objectId"], entry["targetNode"])
             for entry in self.pending_repairs(pid, "comment")
@@ -210,12 +223,12 @@ class Replication:
                 if not await self.restore_parent(pid, node):
                     continue
                 ids[node] = set()
-            repairs.update((cid, node) for cid in completed - ids[node])
+            repairs.update((cid, node) for cid in merged.keys() - ids[node])
         for cid, node in repairs:
             if cid in merged and node in ids:
                 await self.repair(merged[cid], node)
         return sorted(
-            (merged[c] for c in completed),
+            merged.values(),
             key=lambda obj: (obj.createdAt, obj.commentId),
         )
 

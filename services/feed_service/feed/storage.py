@@ -14,7 +14,9 @@ class Unavailable(Exception):
 
 
 class ContractError(Exception):
-    pass
+    def __init__(self, status=None):
+        self.status = status
+        super().__init__(status)
 
 
 class Storage:
@@ -32,7 +34,7 @@ class Storage:
             raise Unavailable(node) from exc
         except httpx.HTTPError as exc:
             log.error("node=%s %s %s: %s", node, method, path, type(exc).__name__)
-            raise ContractError(node) from exc
+            raise ContractError() from exc
         if response.status_code not in expected:
             log.error(
                 "node=%s %s %s: HTTP %s", node, method, path, response.status_code
@@ -71,4 +73,4 @@ class Storage:
             return objects if many else objects[0]
         except (KeyError, TypeError, ValueError) as exc:
             log.error("node=%s GET %s: invalid response", node, path)
-            raise ContractError(node) from exc
+            raise ContractError() from exc
