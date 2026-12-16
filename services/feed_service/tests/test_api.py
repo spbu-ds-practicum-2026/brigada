@@ -77,6 +77,7 @@ async def test_concurrent_requests(api):
     assert sum(r.status_code == 201 for r in comments) == 1
     assert len({r.json()["commentId"] for r in comments}) == 1
     assert all(len(node) == 1 for node in api.nodes.comments[:2])
+    assert api.nodes.count("PUT") == 4  # два для поста, два для комментария
     assert len(api.db.rows("SELECT * FROM feed_index")) == 1
 
 

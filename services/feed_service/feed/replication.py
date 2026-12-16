@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from .db import Database, blocked, check_key, missing, record_result
 from .models import Comment, FeedError, Post, created_at, fingerprint, placement
@@ -10,10 +11,35 @@ log = logging.getLogger(__name__)
 OFFLINE = object()
 
 
+def matches_operation(obj: Post, row) -> bool:
+    """Сверяем неизменяемые поля, не храним в Feed DB текст комментария."""
+    if (
+        not row
+        or row["postId"] != obj.postId
+        or row["authorId"] != obj.authorId
+        or row["createdAt"] != obj.createdAt
+    ):
+        return False
+    if isinstance(obj, Comment):
+        return (
+            row["status"] == "COMPLETED"
+            and row["objectId"] == obj.commentId
+            and row["requestHash"] == fingerprint("comment", obj.text, obj.postId)
+        )
+    return row["status"] == "PUBLISHED" and row["requestHash"] == fingerprint(
+        "post", obj.text
+    )
+
+
 class Replication:
     def __init__(self, db: Database, storage: Storage):
         self.db = db
         self.storage = storage
+        # Один процесс Feed. Слабые ссылки освобождают блокировки после последнего
+        # повтора. Уникальность ID по-прежнему обеспечивает SQLite.
+        self.comment_locks: WeakValueDictionary[str, asyncio.Lock] = (
+            WeakValueDictionary()
+        )
 
     def begin_comment(self, author, key, pid, text):
         digest = fingerprint("comment", text, pid)
@@ -60,6 +86,14 @@ class Replication:
         )
         if op["status"] == "COMPLETED":
             return 200, obj
+        async with self.comment_locks.setdefault(cid, asyncio.Lock()):
+            with self.db.connect() as db:
+                if self.completed(db, cid):
+                    return 200, obj
+            return await self.replicate_comment(obj)
+
+    async def replicate_comment(self, obj: Comment):
+        pid, cid = obj.postId, obj.commentId
         saved = set()
         for node in placement(pid):
             try:
@@ -67,18 +101,21 @@ class Replication:
             except Unavailable:
                 continue
             except ContractError:
-                with self.db.connect(write=True) as db:
-                    if not self.completed(db, cid):
-                        record_result(db, cid, node, conflict=True)
+                conflict = True
             else:
                 saved.add(node)
+                conflict = False
+            # Подтверждение снимает прошлый конфликт именно этого узла, даже
+            # если финализация позже откажет из-за второго узла.
+            with self.db.connect(write=True) as db:
+                if self.completed(db, cid):
+                    return 200, obj
+                record_result(db, cid, node, conflict=conflict)
 
         with self.db.connect(write=True) as db:
-            # Два повтора могут одновременно делать PUT, завершение фиксирует только первый.
+            # Вторая проверка защищает от повтора из другого процесса.
             if self.completed(db, cid):
                 return 200, obj
-            for node in saved:
-                record_result(db, cid, node, conflict=False)
             if not saved or blocked(db, cid):
                 raise FeedError(503, "comment_pending")
             for node in set(placement(pid)) - saved:
@@ -105,23 +142,22 @@ class Replication:
             return False
         with self.db.connect(write=True) as db:
             row = db.execute(
-                "SELECT status FROM post_publication WHERE postId=?", (pid,)
+                "SELECT * FROM post_publication WHERE postId=?", (pid,)
             ).fetchone()
-            if not row or row[0] != "PUBLISHED":
+            if not row or row["status"] != "PUBLISHED":
                 log.info(
                     "Skip repair postId=%s status=%s target=%s",
                     pid,
-                    row[0] if row else "unknown",
+                    row["status"] if row else "unknown",
                     target,
                 )
                 return False
-            if (
-                kind == "comment"
-                and db.execute(
-                    "SELECT 1 FROM comment_operations WHERE objectId=? AND status='PENDING'",
-                    (oid,),
+            if kind == "comment":
+                row = db.execute(
+                    "SELECT * FROM comment_operations WHERE objectId=?", (oid,)
                 ).fetchone()
-            ):
+            if not matches_operation(obj, row):
+                log.warning("Skip unverified source %s=%s target=%s", kind, oid, target)
                 return False
             missing(db, kind, oid, pid, target)
         try:
@@ -163,17 +199,19 @@ class Replication:
         )
 
     async def post(self, pid):
-        self.db.publication(pid, published=True)
+        row = self.db.publication(pid, published=True)
         primary, replica = placement(pid)
-        obj = await self.read_copy(primary, Post, pid)
+        primary_result = await self.read_copy(primary, Post, pid)
+        obj = primary_result
         if obj is None or obj is OFFLINE:
-            missing_primary = obj is None
             obj = await self.read_copy(replica, Post, pid)
             if obj is None or obj is OFFLINE:
                 raise FeedError(503, "post_unavailable")
-            if missing_primary:
-                await self.repair(obj, primary)
-        else:
+        if not matches_operation(obj, row):
+            raise FeedError(502, "post_conflict")
+        if primary_result is None:
+            await self.repair(obj, primary)
+        elif primary_result is not OFFLINE:
             for entry in self.pending_repairs(pid, "post"):
                 await self.repair(obj, entry["targetNode"])
         return obj
@@ -183,9 +221,9 @@ class Replication:
         # Берём нижнюю границу до HTTP: комментарий, завершённый после
         # обоих GET, не должен превращать согласованный ответ в 503.
         required = {
-            r[0]
+            r["objectId"]: r
             for r in self.db.rows(
-                "SELECT objectId FROM comment_operations WHERE postId=? AND status='COMPLETED'",
+                "SELECT * FROM comment_operations WHERE postId=? AND status='COMPLETED'",
                 pid,
             )
         }
@@ -201,17 +239,15 @@ class Replication:
             ids[node] = set()
             for item in items:
                 cid = item.commentId
+                if cid not in required:
+                    continue
+                if not matches_operation(item, required[cid]):
+                    raise FeedError(502, "comment_conflict")
                 if merged.setdefault(cid, item) != item:
                     raise FeedError(502, "comment_conflict")
                 ids[node].add(cid)
-        if required - merged.keys():
+        if required.keys() - merged.keys():
             raise FeedError(503, "comments_unavailable")
-        # На узлах может быть частичная запись до завершения операции.
-        for row in self.db.rows(
-            "SELECT objectId FROM comment_operations WHERE postId=? AND status='PENDING'",
-            pid,
-        ):
-            merged.pop(row[0], None)
         repairs = {
             (entry["objectId"], entry["targetNode"])
             for entry in self.pending_repairs(pid, "comment")
@@ -241,15 +277,33 @@ class Replication:
     async def synchronize(self):
         # Для небольшого стенда списки содержат сами объекты. Сравниваем только
         # назначенные узлы. Неизвестный ответ не равен пустому списку.
+        # Снимок для полной сверки, включая объекты без MISSING.
+        # Непосредственно перед PUT repair повторно проверяет журнал.
+        publications = {
+            r["postId"]: r
+            for r in self.db.rows(
+                "SELECT postId,status,authorId,createdAt,requestHash FROM post_publication"
+            )
+        }
         parents = {}
         for model, kind in ((Post, "post"), (Comment, "comment")):
             lists = await asyncio.gather(*(self.inventory(n, model) for n in range(3)))
             copies = {}
             for node, items in enumerate(lists):
                 for obj in items or []:
-                    if node in placement(obj.postId):
-                        oid = obj.postId if kind == "post" else obj.commentId
-                        copies.setdefault(oid, {})[node] = obj
+                    if node not in placement(obj.postId):
+                        continue
+                    row = publications.get(obj.postId)
+                    if not row or row["status"] != "PUBLISHED":
+                        log.info(
+                            "Skip inventory postId=%s status=%s node=%s",
+                            obj.postId,
+                            row["status"] if row else "unknown",
+                            node,
+                        )
+                        continue
+                    oid = obj.postId if kind == "post" else obj.commentId
+                    copies.setdefault(oid, {})[node] = obj
             outstanding = {
                 (r[0], r[1])
                 for r in self.db.rows(
@@ -262,6 +316,11 @@ class Replication:
                 if any(obj != sample for obj in by_node.values()):
                     log.error("Conflicting copies %s=%s", kind, oid)
                     continue
+                if kind == "post":
+                    if not matches_operation(sample, publications[oid]):
+                        log.error("Unverified postId=%s", oid)
+                        continue
+                    parents[oid] = by_node
                 for target in placement(sample.postId):
                     if lists[target] is None:
                         continue
@@ -275,5 +334,3 @@ class Replication:
                     # подтверждённого повторного PUT, одного GET недостаточно.
                     if await self.repair(sample, target):
                         by_node[target] = sample
-            if kind == "post":
-                parents = copies

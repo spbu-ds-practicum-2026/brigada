@@ -251,3 +251,51 @@ async def test_partial_comment_not_silently_lost(api):
     assert (await api.write(2, "x", pid)).status_code == 201
     api.nodes.offline = {0}
     assert (await api.client.get(f"/posts/{pid}/comments")).status_code == 503
+
+
+async def test_corrupt_source_never_replicated(api):
+    pid = (await api.write()).json()["postId"]
+    path = f"/posts/{pid}"
+    comment = (await api.write(2, "reply", pid)).json()
+    cid = comment["commentId"]
+    nodes = api.nodes
+    original = nodes.posts[1].pop(pid)
+    nodes.posts[0][pid] = {**original, "text": "corrupt"}
+    nodes.comments[1].clear()
+    nodes.comments[0][cid] = {**comment, "authorId": "unexpected"}
+    await api.replicas.synchronize()
+    assert not nodes.posts[1]
+    assert (await api.client.get(path)).status_code == 502
+    nodes.posts[0][pid] = original
+    await api.replicas.synchronize()
+    assert nodes.posts[1][pid] == original and not nodes.comments[1]
+    assert (await api.client.get(path + "/comments")).status_code == 502
+    assert not nodes.comments[1]
+    nodes.comments[0][cid] = comment
+    await api.replicas.synchronize()
+    assert nodes.comments[1] == {cid: comment}
+
+
+async def test_untracked_comment_is_not_a_source(api):
+    pid = (await api.write()).json()["postId"]
+    obj = (await api.write(2, "reply", pid)).json()
+    api.nodes.comments[0]["extra"] = {**obj, "commentId": "extra"}
+    await api.replicas.synchronize()
+    assert (await api.client.get(f"/posts/{pid}/comments")).json() == {"items": [obj]}
+    assert "extra" not in api.nodes.comments[1]
+    assert not api.journal()
+
+
+async def test_alternating_comment_conflicts(api):
+    pid = (await api.write()).json()["postId"]
+    api.nodes.fail_put = {0: 409, 1: 409}
+    assert (await api.write(2, "c", pid)).status_code == 503
+    # Узел 0 уже подтвердил повтор, узел 1 ещё отвечает 409.
+    del api.nodes.fail_put[0]
+    assert (await api.write(2, "c", pid)).status_code == 503
+    api.nodes.offline.add(0)
+    api.nodes.fail_put.clear()
+    r = await api.write(2, "c", pid)
+    assert r.status_code == 201
+    assert api.nodes.comments[0] == api.nodes.comments[1]
+    assert not api.db.rows("SELECT * FROM write_errors")
