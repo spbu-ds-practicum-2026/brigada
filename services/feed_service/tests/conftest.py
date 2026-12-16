@@ -157,3 +157,27 @@ async def eventually(condition):
     async with asyncio.timeout(4):
         while not condition():
             await asyncio.sleep(0.01)
+
+
+@pytest.fixture
+def db_clock(monkeypatch):
+    """Двигаем часы только внутри SQLite теста. Предикат lease остаётся настоящим."""
+    from contextlib import contextmanager
+
+    from feed.db import Database
+
+    connect = Database.connect
+    seconds = 0
+
+    def advance(delta):
+        nonlocal seconds
+        seconds += delta
+
+    @contextmanager
+    def controlled(self, **kwargs):
+        with connect(self, **kwargs) as db:
+            db.create_function("julianday", 1, lambda _: 2461000.5 + seconds / 86400)
+            yield db
+
+    monkeypatch.setattr(Database, "connect", controlled)
+    return advance

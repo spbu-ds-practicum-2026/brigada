@@ -87,7 +87,9 @@ class Saga:
                 (self.storage.settings.lease, post_id, status),
             ).fetchone()
 
-    def check(self, lease):
+    def check(self, lease, expected_status):
+        if lease["status"] != expected_status:
+            raise LeaseLost
         with self.db.connect() as db:
             if not db.execute(
                 f"SELECT 1 FROM post_publication WHERE {OWNED}", dict(lease)
@@ -95,7 +97,9 @@ class Saga:
                 raise LeaseLost
 
     @contextmanager
-    def step(self, lease, changes=None, *, tombstone=False):
+    def step(self, lease, changes=None, *, expected_status="PENDING", tombstone=False):
+        if lease["status"] != expected_status:
+            raise LeaseLost
         # Сначала изменения индекса/журнала, затем CAS как последняя команда.
         # Если владелец сменился или истёк TTL, откатываем ВСЮ транзакцию.
         with self.db.connect(write=True) as db:
@@ -126,7 +130,7 @@ class Saga:
             return True
         except FeedError:
             try:
-                with self.step(lease, "leaseUntil=NULL"):
+                with self.step(lease, "leaseUntil=NULL", expected_status=status):
                     log.info("Will retry postId=%s", post_id)
             except LeaseLost:
                 return False
@@ -145,7 +149,7 @@ class Saga:
             if lease[role + "Saved"]:
                 continue
             node = lease[role + "Node"]
-            self.check(lease)
+            self.check(lease, "PENDING")
             try:
                 await self.storage.put(node, obj)
             except Unavailable:
@@ -200,7 +204,7 @@ class Saga:
     async def compensate(self, lease):
         complete = True
         for node in (lease["primaryNode"], lease["replicaNode"]):
-            self.check(lease)
+            self.check(lease, "COMPENSATING")
             try:
                 await self.storage.delete(node, lease["postId"])
             except (Unavailable, ContractError):
@@ -212,6 +216,7 @@ class Saga:
             """status='CANCELLED',text=NULL,createdAt=NULL,primaryNode=NULL,
             replicaNode=NULL,primarySaved=NULL,replicaSaved=NULL,feedIndexed=NULL,
             missingNode=NULL,leaseVersion=NULL,leaseUntil=NULL""",
+            expected_status="COMPENSATING",
             tombstone=True,
         ):
             log.info("Both DELETE acknowledged postId=%s", lease["postId"])

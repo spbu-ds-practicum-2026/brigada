@@ -3,7 +3,6 @@ import json
 import logging
 import subprocess
 import sys
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -51,6 +50,17 @@ async def test_crash_and_restart(stand, point, saved, copies):
     assert (row["primarySaved"], row["replicaSaved"]) == saved
     assert row["feedIndexed"] == (point == "indexed")
     assert sum(pid in x for x in nodes.posts) == copies
+    primary, replica = row["primaryNode"], row["replicaNode"]
+    route = f"/internal/posts/{pid}"
+    expected = [[n, "PUT", route] for n in (primary, replica)][:copies]
+    if point == "delete_ack":
+        expected = [
+            [primary, "PUT", route],
+            [replica, "PUT", route],
+            [primary, "DELETE", route],
+        ]
+    assert snapshot["calls"] == expected
+    assert len(db.rows("SELECT * FROM feed_index")) == int(point == "indexed")
     print(
         point,
         {
@@ -64,15 +74,24 @@ async def test_crash_and_restart(stand, point, saved, copies):
         if point == "delete_ack":
             assert pid in nodes.cancelled[row["primaryNode"]]
             await eventually(lambda: a.first()["status"] == "CANCELLED")
-            assert nodes.count("DELETE") == 2
+            assert [call for call in nodes.calls if call[1] == "DELETE"] == [
+                (primary, "DELETE", route),
+                (replica, "DELETE", route),
+            ]
+            assert all(pid in nodes.cancelled[n] for n in (primary, replica))
             assert not any(nodes.posts) and a.first()["text"] is None
             assert not db.rows("SELECT * FROM feed_index")
             return
         await eventually(lambda: a.first()["status"] == "PUBLISHED")
-        assert nodes.count("PUT") == 2 - sum(saved)
+        assert [call for call in nodes.calls if call[1] == "PUT"] == [
+            (n, "PUT", route) for n, flag in zip((primary, replica), saved) if not flag
+        ]
+        assert len(db.rows("SELECT * FROM feed_index")) == 1
         assert sum(len(x) for x in nodes.posts) == 2
         for node in (row["primaryNode"], row["replicaNode"]):
-            assert list(nodes.posts[node]) == [pid]
+            assert nodes.posts[node] == {
+                pid: Post.model_validate(dict(row)).model_dump()
+            }
         assert [x["postId"] for x in (await a.client.get("/feed")).json()["items"]] == [
             pid
         ]
@@ -200,8 +219,7 @@ async def test_worker_and_request(api, monkeypatch, caplog):
 
 
 @pytest.mark.parametrize("new_owner", [False, True])
-async def test_late_response(stand, monkeypatch, new_owner):
-    stand.settings = replace(stand.settings, lease=0.15)
+async def test_late_response(stand, monkeypatch, new_owner, db_clock):
     async with stand.start() as a:
         reply, resume = asyncio.Event(), asyncio.Event()
         put = a.saga.storage.put
@@ -216,7 +234,7 @@ async def test_late_response(stand, monkeypatch, new_owner):
         await asyncio.wait_for(reply.wait(), 2)
         old = a.first()
         pid = old["postId"]
-        await asyncio.sleep(0.18)
+        db_clock(stand.settings.lease + 1)
         if new_owner:
             owner = a.saga.claim(pid, "PENDING")
             assert owner["leaseVersion"] == old["leaseVersion"] + 1
@@ -236,7 +254,7 @@ async def test_late_response(stand, monkeypatch, new_owner):
         assert a.first()["status"] == "PUBLISHED" and a.nodes.count("PUT") == 3
 
 
-async def test_delayed_put_after_cancel(api, monkeypatch):
+async def test_delayed_put_after_cancel(api, monkeypatch, db_clock):
     a = api
     hold, resume = asyncio.Event(), asyncio.Event()
     put = a.saga.storage.put
@@ -261,6 +279,7 @@ async def test_delayed_put_after_cancel(api, monkeypatch):
     assert tombstone["status"] == "CANCELLED"
     assert all(pid in a.nodes.cancelled[n] for n in (0, 1))
     await a.saga.storage.delete(0, pid)
+    db_clock(a.settings.lease + a.settings.timeout + 1)
     resume.set()
     assert (await task).json()["status"] == "CANCELLED"
     assert rejected == [409] and dict(a.first()) == tombstone
@@ -268,10 +287,7 @@ async def test_delayed_put_after_cancel(api, monkeypatch):
     assert not a.db.rows("SELECT * FROM feed_index")
 
 
-async def test_expiry_rolls_back_index(stand):
-    import time
-
-    stand.settings = replace(stand.settings, lease=0.1)
+async def test_expiry_rolls_back_index(stand, db_clock):
     async with stand.start() as a:
         row = a.saga.begin("A", uid(1), "пост")
         pid = row["postId"]
@@ -282,10 +298,111 @@ async def test_expiry_rolls_back_index(stand):
                 db.execute(
                     "INSERT INTO feed_index VALUES(?,?)", (pid, row["createdAt"])
                 )
-                time.sleep(0.15)
+                db_clock(stand.settings.lease + 1)
 
         with pytest.raises(LeaseLost):
             await asyncio.to_thread(late_transaction)
         assert not a.first()["feedIndexed"] and not a.db.rows(
             "SELECT * FROM feed_index"
         )
+
+
+async def test_lease_cannot_authorize_wrong_operation(api):
+    row = api.saga.begin("A", uid(1), "пост")
+    pid = row["postId"]
+    owner = api.saga.claim(pid, "PENDING")
+    with pytest.raises(LeaseLost):
+        await api.saga.compensate(owner)
+    assert api.first()["status"] == "PENDING" and not api.nodes.calls
+    await api.write(cancel=True)
+    cleanup = api.saga.claim(pid, "COMPENSATING")
+    for action in (api.saga.index, api.saga.finish):
+        with pytest.raises(LeaseLost):
+            action(cleanup)
+    with pytest.raises(LeaseLost):
+        await api.saga.publish(cleanup)
+    assert not api.nodes.calls
+    assert api.first()["status"] == "COMPENSATING"
+
+
+@pytest.mark.parametrize("expire_after", [0, 1])
+async def test_expired_delete_handler(api, monkeypatch, db_clock, expire_after):
+    row = api.saga.begin("A", uid(1), "пост")
+    await api.write(cancel=True)
+    pid = row["postId"]
+    original = api.saga.storage.delete
+
+    async def expire(node, pid):
+        await original(node, pid)
+        if node == expire_after:
+            db_clock(api.settings.lease + 1)
+
+    monkeypatch.setattr(api.saga.storage, "delete", expire)
+    await api.saga.recover()
+    assert api.first()["status"] == "COMPENSATING" and api.first()["text"] == "пост"
+    assert api.nodes.count("DELETE") == expire_after + 1
+    monkeypatch.setattr(api.saga.storage, "delete", original)
+    await api.saga.recover()
+    assert api.first()["status"] == "CANCELLED" and api.first()["text"] is None
+    assert [n for n, method, path in api.nodes.calls if method == "DELETE"] == [0, 1][
+        : expire_after + 1
+    ] + [0, 1]
+    assert all(pid in api.nodes.cancelled[n] for n in (0, 1))
+
+
+async def test_compensation_paused_before_second_delete(api, monkeypatch, caplog):
+    with monkeypatch.context() as m:
+        pause_indexed(api, m)
+        with pytest.raises(InterruptedError):
+            await api.write()
+    pid = api.first()["postId"]
+    await api.write(cancel=True)
+    api.nodes.offline.add(1)
+    waiting, resume = asyncio.Event(), asyncio.Event()
+    delete = api.saga.storage.delete
+
+    async def pause(node, pid):
+        if node == 1:
+            waiting.set()
+            await resume.wait()
+        await delete(node, pid)
+
+    monkeypatch.setattr(api.saga.storage, "delete", pause)
+    task = asyncio.create_task(api.saga.recover())
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)
+        assert not api.nodes.posts[0] and pid in api.nodes.posts[1]
+        api.nodes.offline.clear()
+        source = Post(**api.nodes.posts[1][pid])
+        with caplog.at_level(logging.INFO):
+            await api.replicas.synchronize()
+            assert f"postId={pid} status=COMPENSATING" in caplog.text
+            assert not await api.replicas.repair(source, 0)
+        assert api.nodes.count("PUT") == 2 and api.nodes.count("DELETE") == 1
+        assert api.first()["status"] == "COMPENSATING"
+    finally:
+        resume.set()
+        await task
+    assert api.first()["status"] == "CANCELLED" and not any(api.nodes.posts)
+    # Даже если сверка увидит старый снимок после удаления, PUT запрещён.
+    api.nodes.posts[1][pid] = source.model_dump()
+    await api.replicas.synchronize()
+    assert not await api.replicas.repair(source, 0)
+    assert api.nodes.count("PUT") == 2 and not api.journal()
+
+
+async def test_tombstone_persists_on_restart(stand):
+    async with stand.start() as a:
+        row = a.saga.begin("A", uid(1), "пост")
+        await a.write(cancel=True)
+        await a.saga.recover()
+    async with stand.start(workers=True) as a:
+        for cancel in (False, True):
+            response = await a.write(cancel=cancel)
+            assert response.status_code == 200 and response.json() == {
+                "postId": row["postId"],
+                "clientOpId": uid(1),
+                "status": "CANCELLED",
+            }
+        assert (await a.write(text="изменено")).status_code == 409
+        assert a.nodes.count("PUT") == 0 and a.first()["text"] is None
