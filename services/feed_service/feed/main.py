@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import sqlite3
 from contextlib import asynccontextmanager
@@ -7,6 +8,7 @@ from uuid import UUID
 
 import httpx
 from fastapi import FastAPI, Header, Query, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from .config import Settings
@@ -68,6 +70,17 @@ def create_app(settings: Settings | None = None, *, transport=None, workers=True
     app.state.saga = saga
     app.state.replicas = replicas
 
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request, exc):
+        # Не возвращаем input: NaN и некорректный Unicode могут вызвать
+        # вторичную ошибку сериализации при формировании ответа 422.
+        detail = [{k: err[k] for k in ("type", "loc", "msg")} for err in exc.errors()]
+        return Response(
+            json.dumps({"detail": detail}),
+            status_code=422,
+            media_type="application/json",
+        )
+
     @app.exception_handler(FeedError)
     async def error(request, exc):
         return JSONResponse({"error": exc.error}, status_code=exc.code)
@@ -108,6 +121,12 @@ def create_app(settings: Settings | None = None, *, transport=None, workers=True
             "PUBLISHED": 409,
         }[row["status"]]
         return operation(row)
+
+    @app.get("/internal/posts/{post_id}/status")
+    async def publication_status(post_id: str):
+        # Gateway проверяет видимость без чтения контента и без события просмотра.
+        row = db.publication(post_id, published=True)
+        return {"postId": row["postId"], "status": row["status"]}
 
     @app.get("/posts/{post_id}")
     async def post(post_id: str):

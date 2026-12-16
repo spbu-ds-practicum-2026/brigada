@@ -6,7 +6,6 @@ from typing import Annotated
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
-from pydantic.alias_generators import to_snake
 
 
 class FeedError(Exception):
@@ -46,8 +45,6 @@ ObjectId = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,100}$")]
 
 
 class Post(BaseModel):
-    # nodes принимает camelCase, но возвращает строки SQLite в snake_case.
-    model_config = ConfigDict(alias_generator=to_snake, populate_by_name=True)
     postId: ObjectId
     authorId: Identifier
     text: str = Field(min_length=1, max_length=500)

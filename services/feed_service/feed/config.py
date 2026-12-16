@@ -15,20 +15,28 @@ class Settings:
     sync_interval: float = 10
 
     def __post_init__(self):
-        if len(self.nodes) != 3 or len(set(self.nodes)) != 3:
+        if str(self.db) == ":memory:" or self.db.is_dir():
+            raise ValueError("FEED_DB must point to a persistent file")
+        origins = set()
+        if len(self.nodes) != 3:
             raise ValueError("STORAGE_NODES must contain three distinct URLs")
         for url in self.nodes:
             parts = urlsplit(url)
             if (
                 parts.scheme not in ("http", "https")
                 or not parts.hostname
-                or parts.username
+                or parts.username is not None
+                or parts.port == 0
+                or any(c.isspace() for c in url)
                 or parts.path
                 or parts.query
                 or parts.fragment
             ):
                 raise ValueError("Expected HTTP(S) origin for each node")
-            _ = parts.port  # validate port
+            port = parts.port or (443 if parts.scheme == "https" else 80)
+            origins.add((parts.scheme, parts.hostname.rstrip("."), port))
+        if len(origins) != 3:
+            raise ValueError("STORAGE_NODES must contain three distinct origins")
         for seconds in (
             self.timeout,
             self.lease,

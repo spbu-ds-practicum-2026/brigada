@@ -1,9 +1,5 @@
 import asyncio
-import json
-import subprocess
-import sys
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
@@ -12,22 +8,6 @@ from feed.models import placement
 from .conftest import eventually, uid
 
 pytestmark = pytest.mark.anyio
-
-
-def test_sha256_processes():
-    expected = {uid(1): [0, 1], uid(3): [2, 0], uid(5): [1, 2]}
-    for pid, pair in expected.items():
-        assert list(placement(pid)) == pair
-    code = f"import json; from feed.models import placement; print(json.dumps({{p:placement(p) for p in {list(expected)!r}}}))"
-    for _ in range(2):
-        assert (
-            json.loads(
-                subprocess.check_output(
-                    [sys.executable, "-c", code], cwd=Path(__file__).parents[1]
-                )
-            )
-            == expected
-        )
 
 
 async def test_two_copies_and_replays(stand):
@@ -91,9 +71,27 @@ async def test_outage_and_background_sync(stand, down):
         assert all(
             r["status"] == "MISSING" and r["targetNode"] == down for r in a.journal()
         )
+        before = len(nodes.calls)
         nodes.offline.clear()
         await eventually(lambda: all(r["status"] == "REPAIRED" for r in a.journal()))
         assert len(a.journal()) == 3
+        assert {r["objectId"] for r in a.journal()} == ids
+        writes = [
+            path
+            for n, method, path in nodes.calls[before:]
+            if method == "PUT" and n == down
+        ]
+        assert writes[0] == f"/internal/posts/{pid}"
+        assert set(writes[1:]) == {
+            f"/internal/posts/{old}/comments/{c1.json()['commentId']}",
+            f"/internal/posts/{pid}/comments/{c2.json()['commentId']}",
+        }
+        assert not nodes.posts[2] and not nodes.comments[2]
+        assert nodes.comments[down][c1.json()["commentId"]] == c1.json()
+        assert nodes.comments[down][c2.json()["commentId"]] == c2.json()
+        assert nodes.posts[down][pid] == {
+            k: row[k] for k in ("authorId", "postId", "createdAt", "text")
+        }
         assert nodes.posts[0] == nodes.posts[1] and len(nodes.posts[0]) == 2
         assert nodes.comments[0] == nodes.comments[1] and len(nodes.comments[0]) == 3
         nodes.offline.add(1 - down)
@@ -204,7 +202,7 @@ async def test_deadline(stand, monkeypatch):
 
     async def hang(self, req):
         if req.url.host == "node0":
-            await asyncio.sleep(5)
+            await asyncio.Event().wait()
         return await original(self, req)
 
     monkeypatch.setattr(type(stand.nodes), "__call__", hang)

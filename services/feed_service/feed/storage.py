@@ -2,6 +2,7 @@ import asyncio
 import logging
 
 import httpx
+from pydantic.alias_generators import to_snake
 
 from .config import Settings
 from .models import Comment, Post
@@ -17,6 +18,18 @@ class ContractError(Exception):
     def __init__(self, status=None):
         self.status = status
         super().__init__(status)
+
+
+def decode_object(model, data):
+    """GET от nodes возвращает строку SQLite. Не смешиваем два набора ключей."""
+    if not isinstance(data, dict):
+        raise TypeError("expected an object")
+    fields = {to_snake(key): key for key in model.model_fields}
+    if data.keys() == fields.keys():
+        data = {fields[key]: value for key, value in data.items()}
+    elif data.keys() != model.model_fields.keys():
+        raise ValueError("unexpected storage fields")
+    return model.model_validate(data)
 
 
 class Storage:
@@ -65,7 +78,7 @@ class Storage:
             if many and not isinstance(data["items"], list):
                 raise ValueError
             objects = [
-                model.model_validate(item)
+                decode_object(model, item)
                 for item in (data["items"] if many else [data])
             ]
             if post_id and any(obj.postId != post_id for obj in objects):

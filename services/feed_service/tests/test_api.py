@@ -90,3 +90,80 @@ async def test_atomic_claim_threads(api):
         )
     )
     assert sum(c is not None for c in claims) == 1
+
+
+async def test_gateway_status(api, monkeypatch):
+    def pause(lease):
+        raise InterruptedError
+
+    with monkeypatch.context() as m:
+        m.setattr(api.saga, "finish", pause)
+        with pytest.raises(InterruptedError):
+            await api.write()
+    pid = api.first()["postId"]
+    path = f"/internal/posts/{pid}/status"
+    calls = api.nodes.calls.copy()
+    hidden = await api.client.get(path)
+    assert hidden.status_code == 404 and hidden.json() == {"error": "not_found"}
+    api.saga.finish(api.first())
+    api.nodes.offline = {0, 1}
+    status = await api.client.get(path)
+    assert status.status_code == 200 and status.json() == {
+        "postId": pid,
+        "status": "PUBLISHED",
+    }
+    assert calls == api.nodes.calls
+    for url in (f"/posts/{pid}", "/feed"):
+        assert (await api.client.get(url)).status_code == 503
+    api.nodes.offline.clear()
+    api.nodes.posts[0].clear()
+    api.nodes.posts[1].clear()
+    assert (await api.client.get(f"/posts/{pid}")).status_code == 503
+
+
+async def test_invalid_requests_do_not_reserve_key(api):
+    headers = {
+        "Idempotency-Key": uid(1),
+        "X-User-Id": "A",
+        "content-type": "application/json",
+    }
+    for payload in [
+        b"{}",
+        b'{"text":null}',
+        b'{"text":"x","authorId":"B"}',
+        b'{"text":NaN}',
+        b'{"text":"\\ud800"}',
+        b"[",
+    ]:
+        result = await api.client.post("/posts", content=payload, headers=headers)
+        assert result.status_code == 422 and result.json()["detail"]
+    for change in (
+        {"Idempotency-Key": "invalid"},
+        {"X-User-Id": " "},
+        {"X-User-Id": "a" * 101},
+    ):
+        result = await api.client.post(
+            "/posts", json={"text": "x"}, headers={**headers, **change}
+        )
+        assert result.status_code == 422
+    assert not api.nodes.calls and not api.db.rows("SELECT * FROM post_publication")
+    pid = (await api.write(text="й")).json()["postId"]
+    for text in ("", " \t ", "x" * 301):
+        assert (await api.write(2, text, pid)).status_code == 422
+    assert not api.db.rows("SELECT * FROM comment_operations")
+    assert (await api.write(2, "я", pid)).status_code == 201
+
+
+async def test_keys_scoped_by_author_and_operation(api):
+    post = await api.write(text="  abc  ")
+    pid = post.json()["postId"]
+    assert (await api.write(text="abc")).status_code == 200
+    assert (await api.write(1, "abc", pid)).status_code == 409
+    replies = await asyncio.gather(
+        *(api.write(2, "abc", pid, author=user) for user in ("A", "B"))
+    )
+    assert {r.status_code for r in replies} == {201}
+    assert len({r.json()["commentId"] for r in replies}) == 2
+    assert (await api.write(2, "abc")).status_code == 409
+    assert len(api.db.rows("SELECT * FROM comment_operations")) == 2
+    assert len(api.db.rows("SELECT * FROM post_publication")) == 1

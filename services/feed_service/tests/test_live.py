@@ -8,6 +8,7 @@ import pytest
 
 from feed.config import Settings
 from feed.models import Comment, Post, created_at
+from feed.storage import decode_object
 
 
 @pytest.mark.skipif(
@@ -36,9 +37,9 @@ def test_live_node_contract():
                     client.put(route, json={**data, "text": "changed"}).status_code
                     == 409
                 )
-            assert Post.model_validate(client.get(f"/posts/{pid}").json()) == post
+            assert decode_object(Post, client.get(f"/posts/{pid}").json()) == post
             assert [
-                Comment.model_validate(item)
+                decode_object(Comment, item)
                 for item in client.get(f"/posts/{pid}/comments").json()["items"]
             ] == [comment]
             for obj, route in [
@@ -46,7 +47,7 @@ def test_live_node_contract():
                 (comment, "/internal/comments"),
             ]:
                 assert obj in [
-                    type(obj).model_validate(item)
+                    decode_object(type(obj), item)
                     for item in client.get(route).json()["items"]
                 ]
             assert client.delete(path).status_code == 204
