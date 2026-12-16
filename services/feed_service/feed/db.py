@@ -1,5 +1,5 @@
 import sqlite3
-from contextlib import contextmanager, closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .models import FeedError, decode_cursor
