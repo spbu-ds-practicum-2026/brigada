@@ -1,6 +1,0 @@
-*
-!requirements.txt
-!feed/
-!feed/*.py
-!feed/*.sql
-feed/__pycache__/
