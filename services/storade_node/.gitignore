@@ -1,9 +1,10 @@
-.vscode/
-.idea/
-# Python
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
-venv/
 .env
+data/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
