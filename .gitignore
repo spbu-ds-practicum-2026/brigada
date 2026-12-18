@@ -1,0 +1,13 @@
+# Локальные данные, окружения и результаты проверок.
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+data/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+test-results/
+playwright-report/

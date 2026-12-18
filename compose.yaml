@@ -1,0 +1,118 @@
+# MiniFeed: общий стенд команды. Один контейнер на компонент,
+# три независимых экземпляра Storage Node и отдельные постоянные тома.
+name: minifeed
+
+x-http-health: &http-health
+  interval: 5s
+  timeout: 3s
+  retries: 12
+  start_period: 10s
+
+x-storage: &storage
+  build: ./services/storade_node
+  environment:
+    DB_PATH: /data/storage.db
+  healthcheck:
+    <<: *http-health
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+  networks: [minifeed]
+
+services:
+  storage1:
+    <<: *storage
+    volumes:
+      - node1_data:/data
+
+  storage2:
+    <<: *storage
+    volumes:
+      - node2_data:/data
+
+  storage3:
+    <<: *storage
+    volumes:
+      - node3_data:/data
+
+  feed:
+    build: ./services/feed_service
+    environment:
+      FEED_DB: /data/feed.db
+      STORAGE_NODES: http://storage1:8000,http://storage2:8000,http://storage3:8000
+      HTTP_TIMEOUT: "1"
+      LEASE_TTL: "10"
+      RECOVERY_INTERVAL: "2"
+      SYNC_INTERVAL: "10"
+    volumes:
+      - feed_data:/data
+    healthcheck:
+      <<: *http-health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/health', timeout=2).close()"]
+    networks: [minifeed]
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    hostname: rabbitmq
+    # Локальные учетные данные учебного стенда. AMQP не публикуется на хост.
+    environment:
+      RABBITMQ_DEFAULT_USER: minifeed
+      RABBITMQ_DEFAULT_PASS: minifeed
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 30s
+    networks: [minifeed]
+
+  stats:
+    build: ./services/stats-service
+    environment:
+      DB_PATH: /data/stats.db
+      RABBITMQ_URL: amqp://minifeed:minifeed@rabbitmq:5672/%2F
+      ENABLE_TEST_ENDPOINTS: "0"
+    volumes:
+      - stats_data:/data
+    healthcheck:
+      <<: *http-health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+    networks: [minifeed]
+
+  gateway:
+    build: ./services/gateway
+    environment:
+      GATEWAY_DB: /data/gateway.db
+      FEED_URL: http://feed:8100
+      STATS_URL: http://stats:8000
+      RABBITMQ_URL: amqp://minifeed:minifeed@rabbitmq:5672/%2F
+      SESSION_TTL: "86400"
+      FEED_TIMEOUT: "25"
+      STATS_DEADLINE: "0.4"
+      OUTBOX_FAILPOINT_FILE: ""
+    ports:
+      - "127.0.0.1:${MINIFEED_PORT:-8000}:8000"
+    volumes:
+      - gateway_data:/data
+    healthcheck:
+      <<: *http-health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+    networks: [minifeed]
+
+# У компонентов нет обязательных depends_on на другие здоровые сервисы:
+# при перезапуске шлюза или Stats во время отказа других компонентов
+# они должны самостоятельно подниматься и восстанавливать соединения.
+# Для начального запуска всех сервисов применяется docker compose up --wait.
+
+networks:
+  minifeed:
+    driver: bridge
+
+volumes:
+  node1_data:
+  node2_data:
+  node3_data:
+  feed_data:
+  stats_data:
+  gateway_data:
+  rabbitmq_data:

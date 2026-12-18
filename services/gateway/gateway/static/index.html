@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#862b38">
+  <title>MiniFeed — Лента универсантов</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a href="/" class="brand" aria-label="MiniFeed, главная">
+        <span class="brand-symbol" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>mini<span class="brand-accent">feed</span><small>УНИВЕРСАНТЫ</small></span>
+      </a>
+      <nav class="navigation" aria-label="Главное меню">
+        <a href="#feed" class="nav-link active">Лента</a>
+        <button id="about-button" class="nav-link" type="button">О проекте</button>
+      </nav>
+      <div class="header-actions">
+        <span id="header-user" class="header-user" hidden></span>
+        <button id="header-login" type="button" class="button button-outline header-login">Войти</button>
+        <button id="header-register" type="button" class="button button-header">Регистрация</button>
+        <button id="header-logout" type="button" class="button button-outline" hidden>Выйти</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="page-shell" id="feed">
+    <section class="page-intro">
+      <div>
+        <div class="eyebrow"><span class="eyebrow-rule"></span> СВОИ СРЕДИ СВОИХ</div>
+        <h1>Лента универсантов<span class="heading-dot">.</span></h1>
+        <p>Мысли, идеи и события студенческой жизни в одном пространстве.</p>
+      </div>
+      <button id="refresh-feed" class="button button-light refresh-button" type="button"><span aria-hidden="true">↻</span> Обновить ленту</button>
+    </section>
+
+    <div class="content-layout">
+      <section class="feed-column" aria-label="Публикации">
+        <section id="composer" class="panel composer" aria-labelledby="composer-title">
+          <div class="panel-heading">
+            <span class="composer-mark" aria-hidden="true">+</span>
+            <div class="panel-title"><h2 id="composer-title">Новая публикация</h2><p id="composer-subtitle">Расскажите, что у вас нового.</p></div>
+          </div>
+          <div id="guest-composer" class="guest-prompt">
+            <p>Войдите в аккаунт, чтобы писать посты, оставлять комментарии и ставить лайки.</p>
+            <button type="button" class="button button-primary" id="composer-login">Войти в MiniFeed</button>
+          </div>
+          <form id="post-form" hidden>
+            <label class="sr-only" for="post-text">Текст публикации</label>
+            <textarea id="post-text" maxlength="500" required placeholder="О чем хочется рассказать?" rows="4"></textarea>
+            <div id="publication-status" class="status-banner" role="status" hidden></div>
+            <div class="composer-footer">
+              <span class="counter"><span id="post-count">0</span>/500</span>
+              <div class="row-actions">
+                <button id="cancel-publication" class="button button-light" type="button" hidden>Отменить публикацию</button>
+                <button id="publish-button" class="button button-primary" type="submit">Опубликовать <span aria-hidden="true">↗</span></button>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        <div class="feed-heading"><h2>Последние публикации</h2><span class="feed-order">Сначала новые</span></div>
+        <p id="feed-notice" class="notice" role="status" hidden></p>
+        <div id="feed-items" class="posts" aria-live="polite"></div>
+        <div id="feed-empty" class="panel empty-state" hidden>
+          <div class="empty-mark" aria-hidden="true">✦</div>
+          <h3>Здесь пока тихо</h3>
+          <p>В ленте еще нет публикаций. Первая история может быть вашей.</p>
+        </div>
+        <div class="load-more"><button id="more-button" class="button button-light" type="button" hidden>Загрузить ещё <span aria-hidden="true">↓</span></button></div>
+      </section>
+
+      <aside class="sidebar" aria-label="Информация">
+        <section class="panel account-panel">
+          <span class="small-caps">ЛИЧНОЕ ПРОСТРАНСТВО</span>
+          <div class="account-row">
+            <span id="account-avatar" class="avatar account-avatar" aria-hidden="true">М</span>
+            <div><h2 id="account-title">Привет, универсант</h2><p id="account-subtitle">Присоединяйтесь к беседе.</p></div>
+          </div>
+          <button id="sidebar-login" class="button button-primary full" type="button">Войти в аккаунт</button>
+          <button id="sidebar-register" class="text-button full" type="button">Создать аккаунт</button>
+          <button id="sidebar-logout" class="button button-light full" type="button" hidden>Выйти из аккаунта</button>
+        </section>
+        <section class="campus-card">
+          <div class="campus-label">САНКТ-ПЕТЕРБУРГ · УНИВЕРСИТЕТ</div>
+          <div class="campus-year"><button id="year-button" type="button" title="Маленькая отсылка к истории университета">1724</button><span>✦</span></div>
+          <p>Традиции, которые<br>объединяют поколения.</p>
+          <div class="collegia" aria-label="Стилизованный мотив Двенадцати коллегий">
+            <div class="collegia-roof"></div>
+            <div class="collegia-windows" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+            <div class="collegia-base"></div>
+          </div>
+        </section>
+        <section class="project-note">
+          <span class="small-caps">MINIFEED / БРИГАДА</span>
+          <p>Учебный проект по основам распределенных вычислений.</p>
+          <button id="sidebar-about" class="text-button" type="button">Подробнее о проекте →</button>
+        </section>
+      </aside>
+    </div>
+    <footer class="footer"><span>MiniFeed © 2026</span><span>Студенческий проект · СПбГУ</span><span>Санкт-Петербург</span></footer>
+  </main>
+
+  <dialog id="auth-dialog" class="dialog auth-dialog" aria-labelledby="auth-title">
+    <div class="dialog-top">
+      <div><div class="small-caps">MINIFEED</div><h2 id="auth-title">Вход в аккаунт</h2></div>
+      <button class="close-button" data-close="auth-dialog" type="button" aria-label="Закрыть">×</button>
+    </div>
+    <p id="auth-description">Ваше студенческое пространство ждет вас.</p>
+    <form id="auth-form">
+      <label for="username">Имя пользователя</label>
+      <input id="username" minlength="3" maxlength="15" required autocomplete="username" placeholder="Например, universant">
+      <label for="password">Пароль</label>
+      <input id="password" type="password" minlength="6" maxlength="20" required autocomplete="current-password" placeholder="От 6 до 20 символов">
+      <p id="auth-error" class="notice error" role="alert" hidden></p>
+      <button id="auth-submit" class="button button-primary full" type="submit">Войти</button>
+    </form>
+    <button id="switch-auth" class="text-button full" type="button">Нет аккаунта? Зарегистрироваться</button>
+  </dialog>
+
+  <dialog id="post-dialog" class="dialog post-dialog" aria-labelledby="detail-title">
+    <div class="dialog-top detail-top">
+      <div><div class="small-caps">ЛЕНТА УНИВЕРСАНТОВ</div><h2 id="detail-title">Публикация</h2></div>
+      <button class="close-button" data-close="post-dialog" type="button" aria-label="Закрыть публикацию">×</button>
+    </div>
+    <div id="detail-notice" class="notice" role="status" hidden></div>
+    <button id="retry-open" type="button" class="button button-light" hidden>Повторить открытие</button>
+    <div id="detail-post"></div>
+    <div id="detail-controls" class="detail-controls" hidden>
+      <button id="refresh-detail" class="text-button" type="button">↻ Обновить счетчики</button>
+    </div>
+    <section id="comment-section" class="comment-section" hidden>
+      <div class="section-heading"><h3>Комментарии</h3><button id="refresh-comments" type="button" class="text-button">Обновить</button></div>
+      <p id="comments-notice" class="notice" role="status" hidden></p>
+      <div id="comment-items"></div>
+      <p id="comments-empty" class="muted" hidden>Комментариев пока нет. Начните обсуждение.</p>
+      <p id="comment-guest" class="muted" hidden>Войдите, чтобы присоединиться к обсуждению.</p>
+      <form id="comment-form" hidden>
+        <label for="comment-text" class="sr-only">Текст комментария</label>
+        <textarea id="comment-text" rows="3" maxlength="300" required placeholder="Напишите комментарий"></textarea>
+        <div class="composer-footer"><span class="counter"><span id="comment-count">0</span>/300</span><button id="send-comment" type="submit" class="button button-primary">Отправить</button></div>
+      </form>
+    </section>
+  </dialog>
+
+  <dialog id="about-dialog" class="dialog auth-dialog" aria-labelledby="about-title">
+    <div class="dialog-top"><div><div class="small-caps">УЧЕБНЫЙ ПРОЕКТ</div><h2 id="about-title">О MiniFeed</h2></div><button class="close-button" type="button" data-close="about-dialog" aria-label="Закрыть">×</button></div>
+    <p>Общая лента коротких текстовых публикаций с просмотрами, комментариями и лайками.</p>
+    <p>Проект создан студентами для курса «Основы распределенных вычислений». Дизайн вдохновлен университетской средой Санкт-Петербурга.</p>
+    <p class="muted">Это независимый учебный прототип, не официальный сервис СПбГУ.</p>
+  </dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
