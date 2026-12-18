@@ -1,0 +1,39 @@
+# RabbitMQ + Stats Service. Для общего docker-compose проекта (Наталья) блоки
+# rabbitmq и stats переносятся как есть, а build меняется на путь ./services/stats-service.
+services:
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    # Фиксированный hostname обязателен: RabbitMQ хранит данные в папке, названной по имени узла.
+    # Без него после `docker compose down` / `up` контейнер получит другой hostname,
+    # и durable-очереди с сообщениями «пропадут» (останутся в старой папке тома).
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: minifeed
+      RABBITMQ_DEFAULT_PASS: minifeed
+    ports:
+      - "5672:5672"      # AMQP
+      - "15672:15672"    # веб-интерфейс http://localhost:15672 (minifeed / minifeed)
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  stats:
+    build: .
+    environment:
+      DB_PATH: /data/stats.db
+      RABBITMQ_URL: amqp://minifeed:minifeed@rabbitmq:5672/%2F
+    ports:
+      - "8010:8000"
+    volumes:
+      - stats_data:/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+volumes:
+  rabbitmq_data:
+  stats_data:
