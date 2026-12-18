@@ -1,0 +1,14 @@
+# Дополнение только для изолированного учебного стенда с тестами отказов.
+# Запуск: docker compose -f compose.yaml -f compose.demo.yaml up -d --build --wait
+services:
+  rabbitmq:
+    ports:
+      - "127.0.0.1:${RABBITMQ_UI_PORT:-15672}:15672"
+
+  stats:
+    environment:
+      ENABLE_TEST_ENDPOINTS: "1"
+
+  gateway:
+    environment:
+      OUTBOX_FAILPOINT_FILE: /data/fail-after-confirm
